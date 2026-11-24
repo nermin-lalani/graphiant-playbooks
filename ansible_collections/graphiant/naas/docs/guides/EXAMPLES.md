@@ -2497,6 +2497,8 @@ segments:
 
 With `--check`, nothing is pushed; state is still read and would-be payloads are logged under `[check_mode]`, with `changed` reflecting whether an apply would be needed. With `--diff`, pending changes appear in Ansible `diff` (`before` / `after`) and `details.diff_plan` (per-device neighbor/aggregation state under `edge.segments`).
 
+**Validation:** the desired config is validated before anything is applied, so a bad value fails fast with a clear message — including under `--check`, so a dry run catches mistakes instead of validating nothing. Structural references are checked for every operation: each neighbor `remoteIpv4Address` must be a valid IPv4 address, each `lanSegment` must exist in the enterprise (validated against the live LAN segment list), and each aggregation `prefix` must be a canonical network (no host bits). On `configure`, neighbor value ranges are also checked — `peerAs` (1–4294967295), `holdTimer` (0 or 3–65535), `keepaliveTimer` (less than `holdTimer`), BFD `minimumInterval` (250–30000) and `localMultiplier` (1–255) — along with routing-policy existence for each filter field and that `localInterface` exists on the device (as a main interface or a `Name.vlan` subinterface). Entries marked `state: absent` are skipped.
+
 ### Configure BGP peering and/or route aggregations
 
 ```yaml

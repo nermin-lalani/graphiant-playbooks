@@ -18,6 +18,7 @@ part of that comparison -- the device GET returns it, so it is pushed only when 
 configured value differs -- and it is redacted in the logged diff.
 """
 
+import ipaddress
 from typing import Any, Dict
 
 from .base_manager import BaseManager
@@ -101,6 +102,147 @@ class BGPManager(BaseManager):
                 out.setdefault(camel, out[snake])  # camelCase takes precedence when both given
                 del out[snake]
         return out
+
+    # --- Pre-apply validation ---------------------------------------------
+    # Validate a device's desired BGP config before building the payload or diffing,
+    # so a bad value fails fast with a clear message -- including under check mode,
+    # where the diff alone would otherwise "validate nothing".
+
+    _BGP_ASN_MIN = 1
+    _BGP_ASN_MAX = 4294967295
+    _NEIGHBOR_FILTER_FIELDS = ("ipv4InboundFilter", "ipv4OutboundFilter", "ipv6InboundFilter", "ipv6OutboundFilter")
+
+    @staticmethod
+    def _device_interface_names(device_dict):
+        """Set of interface names on the device: each ``name`` plus every ``name.vlan`` subinterface."""
+        names = set()
+        for interface in (device_dict or {}).get("interfaces") or []:
+            if not isinstance(interface, dict):
+                continue
+            name = interface.get("name")
+            if not name:
+                continue
+            names.add(name)
+            for sub in interface.get("subinterfaces") or []:
+                if isinstance(sub, dict) and sub.get("vlan") is not None:
+                    names.add(f"{name}.{sub['vlan']}")
+        return names
+
+    def _validate_neighbor(self, neighbor, seg_name, device_dict, action="add"):
+        """
+        Validate one desired BGP neighbor; raise ConfigurationError on the first problem.
+
+        The remoteIpv4Address format is checked for every action. The value ranges
+        (peerAs/holdTimer/keepalive/BFD), routing-policy existence, and localInterface
+        presence apply only to configure (``add``), since those fields are not applied
+        when deconfiguring or detaching.
+        """
+        address = neighbor.get("remoteIpv4Address")
+        # 38h: remoteIpv4Address must be a valid IPv4 address (all actions reference the neighbor by it).
+        try:
+            ipaddress.IPv4Address(address)
+        except (ipaddress.AddressValueError, ValueError, TypeError):
+            raise ConfigurationError(
+                f"BGP neighbor remoteIpv4Address '{address}' in segment '{seg_name}' is not a valid IPv4 address."
+            )
+        ctx = f"BGP neighbor {address} in segment '{seg_name}'"
+
+        # The remaining checks validate values that are only applied on configure.
+        if action != "add":
+            return
+
+        # 38c: peerAs range.
+        peer_as = neighbor.get("peerAs")
+        if peer_as is not None and not (self._BGP_ASN_MIN <= peer_as <= self._BGP_ASN_MAX):
+            raise ConfigurationError(
+                f"{ctx}: peerAs {peer_as} is out of range ({self._BGP_ASN_MIN}-{self._BGP_ASN_MAX})."
+            )
+
+        # 38d: holdTimer is 0, or 3-65535.
+        hold = neighbor.get("holdTimer")
+        if hold is not None and hold != 0 and not (3 <= hold <= 65535):
+            raise ConfigurationError(f"{ctx}: holdTimer {hold} must be 0 or between 3 and 65535.")
+
+        # 38e: keepalive must be less than holdTimer (BGP convention is <= holdTimer/3). Checked only
+        # when the config sets both, to avoid mixing with defaults or live device state.
+        keepalive = neighbor.get("keepaliveTimer")
+        if hold is not None and hold != 0 and keepalive is not None and keepalive >= hold:
+            raise ConfigurationError(
+                f"{ctx}: keepaliveTimer {keepalive} must be less than holdTimer {hold} "
+                f"(recommended keepaliveTimer <= holdTimer/3)."
+            )
+
+        # 38f: BFD minimumInterval range.
+        minimum_interval = neighbor.get("minimumInterval")
+        if minimum_interval is not None and not (250 <= minimum_interval <= 30000):
+            raise ConfigurationError(f"{ctx}: minimumInterval {minimum_interval} must be between 250 and 30000.")
+
+        # 38g: BFD localMultiplier range.
+        local_multiplier = neighbor.get("localMultiplier")
+        if local_multiplier is not None and not (1 <= local_multiplier <= 255):
+            raise ConfigurationError(f"{ctx}: localMultiplier {local_multiplier} must be between 1 and 255.")
+
+        # 38a: each named routing-policy filter (not 'absent'/blank) must exist as a global policy.
+        for field in self._NEIGHBOR_FILTER_FIELDS:
+            value = neighbor.get(field)
+            if value is None:
+                continue
+            name = str(value).strip()
+            if name == "" or name.lower() == "absent":
+                continue
+            if self.gsdk.get_global_routing_policy_id(name) is None:
+                raise ConfigurationError(
+                    f"{ctx}: routing policy '{name}' ({field}) not found. "
+                    "Configure global BGP filters first "
+                    "(e.g. graphiant_global_config with sample_global_bgp_filters.yaml)."
+                )
+
+        # 38i: localInterface must exist on the device (as a main interface or a name.vlan subinterface).
+        local_interface = neighbor.get("localInterface")
+        if local_interface and local_interface not in self._device_interface_names(device_dict):
+            raise ConfigurationError(
+                f"{ctx}: localInterface '{local_interface}' does not exist on the device. "
+                f"Available interfaces: {sorted(self._device_interface_names(device_dict))}"
+            )
+
+    def _validate_device_config(self, config, device_dict, lan_segments, action="add"):
+        """
+        Validate a device's desired BGP config (segments, neighbors, aggregations) before applying.
+
+        Raises ConfigurationError on the first problem, so any action fails fast with a clear message
+        even under check mode. Structural references -- the LAN segment, each neighbor
+        address, and each aggregation prefix -- are validated for every action; neighbor value ranges,
+        policy existence and localInterface presence apply to configure only. Entries marked
+        ``state: absent`` are skipped.
+        """
+        config = self._camelize(config)
+        for entry in config.get("segments") or []:
+            entry = self._camelize(entry)
+            seg_name = entry.get("lanSegment")
+            # 38j: the LAN segment must exist in this enterprise (catches typos silently accepted before).
+            if seg_name not in lan_segments:
+                raise ConfigurationError(
+                    f"BGP LAN segment '{seg_name}' does not exist in this enterprise. Create it first "
+                    f"(e.g. 'lan_segments_management.yml --tag configure'). "
+                    f"Available LAN segments: {sorted(lan_segments)}"
+                )
+            for neighbor in entry.get("neighbors") or []:
+                neighbor = self._camelize(neighbor)
+                if not self._is_absent(neighbor):
+                    self._validate_neighbor(neighbor, seg_name, device_dict, action)
+            for aggregation in entry.get("bgpAggregations") or []:
+                aggregation = self._camelize(aggregation)
+                if self._is_absent(aggregation):
+                    continue
+                # 38k: aggregation prefix must be a valid network in canonical (strict) form.
+                prefix = aggregation.get("prefix")
+                try:
+                    ipaddress.ip_network(prefix, strict=True)
+                except (ValueError, TypeError):
+                    raise ConfigurationError(
+                        f"BGP aggregation prefix '{prefix}' in segment '{seg_name}' is not a valid network "
+                        "in canonical form (e.g. 10.0.0.0/24, with no host bits set)."
+                    )
 
     def _build_device_payload(self, config, action, device_name=None, vault_md5_passwords=None, device_dict=None):
         """
@@ -873,10 +1015,19 @@ class BGPManager(BaseManager):
 
             enterprise = self.gsdk.enterprise_info["company_name"]
 
+            # Enterprise LAN segments are used to validate referenced segment names (all actions).
+            lan_segments = self.gsdk.get_lan_segments_dict() or {}
+
             for device_config in config_data.get("bgpPeering") or []:
                 for device_name, config in device_config.items():
                     try:
                         device_id, device_dict = fetch_device_by_name(self.gsdk, device_name, enterprise)
+
+                        # Validate the desired config up front so a bad value fails fast, with a clear
+                        # message, even under check mode. Structural references (neighbor address, LAN
+                        # segment, aggregation prefix) are checked for every action; value ranges, policy
+                        # existence and localInterface presence apply to configure only.
+                        self._validate_device_config(config, device_dict, lan_segments, action)
 
                         config_payload = self._build_device_payload(
                             config, action, device_name, vault_md5, device_dict=device_dict

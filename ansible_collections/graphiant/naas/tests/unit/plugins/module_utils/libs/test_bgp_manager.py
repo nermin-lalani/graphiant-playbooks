@@ -432,6 +432,7 @@ def test_prune_keeps_new_neighbor_on_configure() -> None:
 def test_apply_skips_matching_device_and_pushes_changed(mock_fetch) -> None:
     mgr = _make_manager()
     mgr.gsdk.enterprise_info = {"company_name": "acme"}
+    mgr.gsdk.get_lan_segments_dict.return_value = {"lan-1": 1}
 
     config = {
         "bgpPeering": [
@@ -467,6 +468,7 @@ def test_apply_skips_matching_device_and_pushes_changed(mock_fetch) -> None:
 def test_apply_no_push_when_all_match(mock_fetch) -> None:
     mgr = _make_manager()
     mgr.gsdk.enterprise_info = {"company_name": "acme"}
+    mgr.gsdk.get_lan_segments_dict.return_value = {"lan-1": 1}
     config = {"bgpPeering": [{"edge-1": {"segments": [{"lanSegment": "lan-1", "neighbors": [_NEIGHBOR_CFG]}]}}]}
     mgr.render_config_file = MagicMock(return_value=config)
     mock_fetch.return_value = (1, _device_dict(neighbors=[_get_neighbor()]))
@@ -1188,3 +1190,166 @@ def test_device_diff_md5_removal_renders_visible_diff() -> None:
     assert nb["md5Password"] == "********"
     assert na["md5Password"] is None
     assert "old-secret" not in str((red_before, red_after))
+
+
+# --- pre-apply validation ---------------------------------------------------
+
+_IFACE_DEVICE = {"interfaces": [{"name": "GigabitEthernet6", "subinterfaces": [{"vlan": 2000}]},
+                                {"name": "GigabitEthernet1", "subinterfaces": []}]}
+
+
+def test_validate_rejects_bad_remote_address() -> None:  # 38h
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="not a valid IPv4"):
+        mgr._validate_neighbor({"remoteIpv4Address": "999.1.1.1", "peerAs": 1}, "lan-1", {})
+
+
+def test_validate_rejects_peer_as_out_of_range() -> None:  # 38c
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="peerAs"):
+        mgr._validate_neighbor({"remoteIpv4Address": "10.1.1.1", "peerAs": 0}, "lan-1", {})
+    with pytest.raises(ConfigurationError, match="peerAs"):
+        mgr._validate_neighbor({"remoteIpv4Address": "10.1.1.1", "peerAs": 4294967296}, "lan-1", {})
+
+
+def test_validate_rejects_bad_hold_timer_but_allows_zero() -> None:  # 38d
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="holdTimer"):
+        mgr._validate_neighbor({"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "holdTimer": 2}, "lan-1", {})
+    mgr._validate_neighbor({"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "holdTimer": 0}, "lan-1", {})
+
+
+def test_validate_rejects_keepalive_not_less_than_hold() -> None:  # 38e
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="keepaliveTimer"):
+        mgr._validate_neighbor(
+            {"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "holdTimer": 30, "keepaliveTimer": 30}, "lan-1", {}
+        )
+
+
+def test_validate_rejects_bad_minimum_interval() -> None:  # 38f
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="minimumInterval"):
+        mgr._validate_neighbor({"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "minimumInterval": 100}, "lan-1", {})
+
+
+def test_validate_rejects_bad_local_multiplier() -> None:  # 38g
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="localMultiplier"):
+        mgr._validate_neighbor({"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "localMultiplier": 0}, "lan-1", {})
+
+
+def test_validate_rejects_unknown_filter_policy_but_allows_absent() -> None:  # 38a
+    mgr = _make_manager()
+    mgr.gsdk.get_global_routing_policy_id.return_value = None
+    with pytest.raises(ConfigurationError, match="routing policy"):
+        mgr._validate_neighbor(
+            {"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "ipv4InboundFilter": "nope"}, "lan-1", {}
+        )
+    # 'absent' means detach, not a policy reference -- it must not be validated.
+    mgr._validate_neighbor(
+        {"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "ipv4InboundFilter": "absent"}, "lan-1", {}
+    )
+
+
+def test_validate_local_interface_presence() -> None:  # 38i
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="localInterface"):
+        mgr._validate_neighbor(
+            {"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "localInterface": "GigabitEthernet9"}, "lan-1", _IFACE_DEVICE
+        )
+    # Both a base interface and a name.vlan subinterface are accepted.
+    mgr._validate_neighbor(
+        {"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "localInterface": "GigabitEthernet6.2000"},
+        "lan-1",
+        _IFACE_DEVICE,
+    )
+    mgr._validate_neighbor(
+        {"remoteIpv4Address": "10.1.1.1", "peerAs": 1, "localInterface": "GigabitEthernet1"}, "lan-1", _IFACE_DEVICE
+    )
+
+
+def test_validate_rejects_unknown_lan_segment() -> None:  # 38j
+    mgr = _make_manager()
+    cfg = {"segments": [{"lanSegment": "typo-seg", "neighbors": [{"remoteIpv4Address": "10.1.1.1", "peerAs": 1}]}]}
+    with pytest.raises(ConfigurationError, match="LAN segment"):
+        mgr._validate_device_config(cfg, {}, {"lan-1": 1})
+
+
+def test_validate_rejects_bad_aggregation_prefix() -> None:  # 38k
+    mgr = _make_manager()
+    # Host bits set -> strict parsing rejects it.
+    cfg = {"segments": [{"lanSegment": "lan-1", "bgpAggregations": [{"prefix": "10.0.0.1/24"}]}]}
+    with pytest.raises(ConfigurationError, match="aggregation prefix"):
+        mgr._validate_device_config(cfg, {}, {"lan-1": 1})
+
+
+def test_validate_accepts_valid_config() -> None:
+    mgr = _make_manager()
+    mgr.gsdk.get_global_routing_policy_id.return_value = 7
+    cfg = {
+        "segments": [
+            {
+                "lanSegment": "lan-1",
+                "neighbors": [
+                    {
+                        "remoteIpv4Address": "10.1.1.1",
+                        "peerAs": 65001,
+                        "holdTimer": 90,
+                        "keepaliveTimer": 30,
+                        "minimumInterval": 1000,
+                        "localMultiplier": 3,
+                        "localInterface": "GigabitEthernet6.2000",
+                        "ipv4InboundFilter": "p1",
+                    }
+                ],
+                "bgpAggregations": [{"prefix": "10.0.0.0/24"}],
+            }
+        ]
+    }
+    mgr._validate_device_config(cfg, _IFACE_DEVICE, {"lan-1": 1})  # must not raise
+
+
+def test_validate_skips_absent_entries() -> None:
+    """state: absent neighbors/aggregations are being removed, so they are not validated."""
+    mgr = _make_manager()
+    cfg = {
+        "segments": [
+            {
+                "lanSegment": "lan-1",
+                "neighbors": [{"remoteIpv4Address": "not-an-ip", "peerAs": 1, "state": "absent"}],
+                "bgpAggregations": [{"prefix": "not-a-prefix", "state": "absent"}],
+            }
+        ]
+    }
+    mgr._validate_device_config(cfg, {}, {"lan-1": 1})  # must not raise
+
+
+# --- validation scoping across actions --------------------------------------
+
+@pytest.mark.parametrize("action", ["add", "delete", "detach"])
+def test_validate_structural_checks_run_on_every_action(action) -> None:
+    """A bad neighbor address and an unknown LAN segment are rejected for all actions."""
+    mgr = _make_manager()
+    with pytest.raises(ConfigurationError, match="not a valid IPv4"):
+        mgr._validate_neighbor({"remoteIpv4Address": "nope", "peerAs": 1}, "lan-1", {}, action)
+
+    cfg = {"segments": [{"lanSegment": "typo", "neighbors": [{"remoteIpv4Address": "10.1.1.1"}]}]}
+    with pytest.raises(ConfigurationError, match="LAN segment"):
+        mgr._validate_device_config(cfg, {}, {"lan-1": 1}, action)
+
+
+@pytest.mark.parametrize("action", ["delete", "detach"])
+def test_validate_value_ranges_skipped_on_delete_and_detach(action) -> None:
+    """Value ranges, policy existence and localInterface aren't applied on delete/detach,
+    so an out-of-range or unknown value there must not fail the operation."""
+    mgr = _make_manager()
+    mgr.gsdk.get_global_routing_policy_id.return_value = None
+    neighbor = {
+        "remoteIpv4Address": "10.1.1.1",
+        "peerAs": 0,  # out of range -- would fail on configure
+        "holdTimer": 2,  # invalid -- would fail on configure
+        "ipv4InboundFilter": "missing-policy",  # unknown -- would fail on configure
+        "localInterface": "GigabitEthernet9",  # absent -- would fail on configure
+    }
+    mgr._validate_neighbor(neighbor, "lan-1", {}, action)  # must not raise
